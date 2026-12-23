@@ -35,3 +35,90 @@ jobs:
       - name: Install LibreOffice
         if: inputs.fixture != ''
         run: choco install libreoffice-fresh --yes --no-progress
+      - name: Set up Node
+        if: inputs.fixture != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Fetch encrypted integration bundle
+        if: inputs.fixture != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:FIXTURE_TAG -notmatch '^virtual-printer-[a-z0-9-]+$') { throw "Invalid fixture tag." }
+          $draft = gh release view $env:FIXTURE_TAG --json isDraft --repo $env:GITHUB_REPOSITORY | ConvertFrom-Json
+          if (-not $draft.isDraft) { throw "Test bundles must be drafts." }
+          gh release download $env:FIXTURE_TAG --repo $env:GITHUB_REPOSITORY --pattern fixture.enc --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw "Fixture download failed." }
+      - name: Decrypt private integration fixture
+        if: inputs.fixture != ''
+        shell: pwsh
+        env:
+          FIXTURE_KEY: ${{ secrets.FLUXSHOP_VIRTUAL_FIXTURE_KEY }}
+        run: |
+          $program = @'
+          const { readFileSync, writeFileSync } = require('fs');
+          const { createDecipheriv } = require('crypto');
+          const path = require('path');
+          const input = readFileSync(path.join(process.env.RUNNER_TEMP, 'fixture.enc'));
+          const decipher = createDecipheriv('aes-256-gcm', Buffer.from(process.env.FIXTURE_KEY, 'hex'), input.subarray(0,12));
+          decipher.setAuthTag(input.subarray(12,28));
+          writeFileSync(path.join(process.env.RUNNER_TEMP, 'fixture.zip'), Buffer.concat([decipher.update(input.subarray(28)), decipher.final()]));
+          '@
+          $program | node
+          if ($LASTEXITCODE) { throw "Fixture authentication failed." }
+          Remove-Item Env:FIXTURE_KEY
+          Expand-Archive (Join-Path $env:RUNNER_TEMP 'fixture.zip') (Join-Path $env:RUNNER_TEMP 'fluxshop-integration')
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'fixture.zip')
+      - name: Prepare disposable Postgres and object storage
+        if: inputs.fixture != ''
+        shell: pwsh
+        run: |
+          $service = Get-Service 'postgresql-x64-*' | Select-Object -First 1
+          Set-Service $service.Name -StartupType Manual
+          Start-Service $service.Name
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\createdb.exe" -U postgres -h 127.0.0.1 fluxshop_test
+          if ($LASTEXITCODE) { throw "Postgres setup failed." }
+          'FLUXSHOP_TEST_DATABASE_URL=postgresql://postgres:root@127.0.0.1:5432/fluxshop_test' >> $env:GITHUB_ENV
+          'FLUXSHOP_TEST_STORAGE_ENDPOINT=http://127.0.0.1:9000' >> $env:GITHUB_ENV
+          python -m pip install 'moto[server]==5.1.17'
+          if ($LASTEXITCODE) { throw "Storage fixture install failed." }
+          $moto = (Get-Command moto_server).Source
+          Start-Process $moto -ArgumentList '-H','127.0.0.1','-p','9000' -RedirectStandardOutput "$env:RUNNER_TEMP\moto-out.log" -RedirectStandardError "$env:RUNNER_TEMP\moto-error.log"
+          $ready = $false
+          for ($i=0; $i -lt 30; $i++) {
+            try { Invoke-WebRequest 'http://127.0.0.1:9000' -TimeoutSec 2 | Out-Null; $ready = $true; break } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $ready) { throw "Storage fixture unavailable." }
+      - name: Run the real API and Windows customer worker
+        if: inputs.fixture != ''
+        shell: pwsh
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'fluxshop-integration'
+          Set-Location $folder
+          npm install -g pnpm@11.18.0
+          if ($LASTEXITCODE) { throw "pnpm installation failed." }
+          pnpm install --frozen-lockfile --ignore-workspace
+          if ($LASTEXITCODE) { throw "API dependency installation failed." }
+          $env:DATABASE_URL = $env:FLUXSHOP_TEST_DATABASE_URL
+          pnpm exec drizzle-kit push --force
+          if ($LASTEXITCODE) { throw "Database schema setup failed." }
+          foreach ($name in 'print-queue','fluxshop-customer-flow','fluxshop-billing','free-coupon-checkout') {
+            pnpm "db:migrate:$name"
+            if ($LASTEXITCODE) { throw "Database migration failed." }
+          }
+          $env:FLUXSHOP_TEST_NATIVE_EXE = Join-Path $folder 'virtual-tests.exe'
+          $env:FLUXSHOP_TEST_APP = Join-Path $folder 'FluxShop.exe'
+          $env:FLUXSHOP_TEST_INVENTORY = Join-Path $env:RUNNER_TEMP 'virtual-inventory.json'
+          pnpm exec tsx scripts/fluxshop-virtual-printer-test.ts
+          if ($LASTEXITCODE) { throw "FluxShop virtual print integration failed." }
+      - name: Remove private fixture and virtual printer
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'fluxshop-integration') -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'fixture.enc') -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'fixture.zip') -Force -ErrorAction SilentlyContinue
+          Remove-Printer -Name $env:FLUXSHOP_TEST_QUEUE -ErrorAction SilentlyContinue
