@@ -105,6 +105,9 @@ jobs:
             if (Test-Path $env:FLUXSHOP_SMOKE_LOG) { Get-Content $env:FLUXSHOP_SMOKE_LOG }
             if ($smoke.ExitCode -ne 0) { throw "Candidate smoke test failed ($flag)." }
           }
+          $units = Start-Process "$dir/extracted/updater-tests.exe" -ArgumentList '--nocapture' -NoNewWindow -PassThru
+          if (-not $units.WaitForExit(30000)) { $units.Kill(); throw "Native unit tests timed out." }
+          if ($units.ExitCode -ne 0) { throw "Native unit tests failed." }
           $env:FLUXSHOP_SMOKE_LOG = Join-Path $env:RUNNER_TEMP "candidate-launch.log"
           $process = Start-Process "$dir/extracted/updater-tests.exe" -ArgumentList 'real_startup_and_rollback','--ignored','--nocapture' -NoNewWindow -PassThru
           if (-not $process.WaitForExit(80000)) { $process.Kill(); throw "Updater test process timed out." }
