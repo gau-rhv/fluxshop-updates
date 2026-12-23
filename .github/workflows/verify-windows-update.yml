@@ -1,0 +1,101 @@
+name: Verify Windows update
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Published installer version
+        required: true
+        default: v0.2.2-preview.1
+      update_version:
+        description: Expected version on the public update channel
+        required: true
+        default: '0.2.2'
+      candidate:
+        description: Optional draft package with compiled updater tests
+        required: false
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASELINE_RELEASE: ${{ inputs.baseline }}
+      EXPECTED_VERSION: ${{ inputs.update_version }}
+      TEST_PACKAGE: ${{ inputs.candidate }}
+      BUILD_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Exercise installation and the public update channel
+        shell: pwsh
+        run: |
+          if ($env:BASELINE_RELEASE -notmatch '^v\d+\.\d+\.\d+-preview\.\d+$' -or $env:EXPECTED_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version." }
+          $root = "https://github.com/gau-rhv/fluxshop-updates/releases/download"
+          $setup = Join-Path $env:RUNNER_TEMP "FluxShop-Setup.exe"
+          curl.exe -fsSL --retry 3 -o $setup "$root/$env:BASELINE_RELEASE/FluxShop-Setup-$env:BUILD_ARCH.exe"
+          if ($LASTEXITCODE) { throw "Installer download failed." }
+          $dest = Join-Path $env:RUNNER_TEMP "FluxShop-e2e"
+          $install = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$dest`"" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Baseline install failed." }
+          $exe = Join-Path $dest "FluxShop.exe"
+          $expected = Invoke-RestMethod "$root/desktop-updates/manifest-$env:BUILD_ARCH.json"
+          if ($expected.version -ne $env:EXPECTED_VERSION -or $expected.architecture -ne $env:BUILD_ARCH) { throw "Unexpected signed channel release." }
+          $wasCurrent = (Get-FileHash $exe -Algorithm SHA256).Hash -eq $expected.sha256
+          $shouldUpgrade = [version]($env:BASELINE_RELEASE.Substring(1).Split('-')[0]) -lt [version]$env:EXPECTED_VERSION
+          # These preferences belong to the disposable Windows runner's user.
+          $reg = "HKCU:\Software\Fluxella\FluxShop"
+          New-Item -Path $reg -Force | Out-Null
+          $prefs = '{"language":"hi","onboardingComplete":true,"backgroundMode":true,"startWithWindows":false,"automaticUpdates":true}'
+          New-ItemProperty -Path $reg -Name PreferencesV1 -Value $prefs -PropertyType String -Force | Out-Null
+          $env:FLUXSHOP_SMOKE_LOG = Join-Path $env:RUNNER_TEMP "update-launch.log"
+          $before = (Get-FileHash $exe).Hash
+          $app = Start-Process $exe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(120)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              $installedHash = (Get-FileHash $exe).Hash
+              $running = Get-CimInstance Win32_Process -Filter "Name='FluxShop.exe'" | Where-Object ExecutablePath -eq $exe
+              $backup = Get-ChildItem $dest -Directory -Filter ".fluxshop-update-*" | Where-Object { Test-Path (Join-Path $_.FullName 'previous.exe') }
+              if ($shouldUpgrade -and $app.HasExited -and $installedHash -eq $expected.sha256 -and $running -and -not $backup) { break }
+              if (-not $shouldUpgrade -and (Get-Content $env:FLUXSHOP_SMOKE_LOG -ErrorAction Ignore | Select-String 'Page finished:')) {
+                Start-Sleep -Seconds 10
+                $app.Refresh()
+                $installedHash = (Get-FileHash $exe).Hash
+                break
+              }
+            } while ((Get-Date) -lt $deadline)
+            if ($shouldUpgrade) {
+              if ($wasCurrent -or -not $app.HasExited -or $installedHash -ne $expected.sha256 -or -not $running -or $backup) { throw "Automatic update did not replace and restart the installed baseline." }
+              Write-Output "Verified automatic upgrade to $env:EXPECTED_VERSION on $env:BUILD_ARCH."
+            } else {
+              if ($app.HasExited -or $installedHash -ne $before) { throw "Current release unexpectedly exited or changed." }
+              Write-Output "Verified public installer starts and the current channel does not replace it on $env:BUILD_ARCH."
+            }
+            if ((Get-ItemProperty -Path $reg -Name PreferencesV1).PreferencesV1 -ne $prefs) { throw "The update changed saved Windows settings." }
+          } finally {
+            Get-CimInstance Win32_Process -Filter "Name='FluxShop.exe'" | Where-Object ExecutablePath -eq $exe | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore }
+          }
+      - name: Run compiled candidate updater tests
+        if: inputs.candidate != ''
+        shell: pwsh
+        run: |
+          if ($env:TEST_PACKAGE -notmatch '^updater-validation-[0-9a-f]{7,40}$') { throw "Invalid test package." }
+          $manifest = gh release view $env:TEST_PACKAGE --repo $env:GITHUB_REPOSITORY --json isDraft | ConvertFrom-Json
+          if (-not $manifest.isDraft) { throw "Updater test files belong to a draft release." }
+          $dir = Join-Path $env:RUNNER_TEMP "updater-fixtures"
+          gh release download $env:TEST_PACKAGE --repo $env:GITHUB_REPOSITORY --pattern "updater-test-$env:BUILD_ARCH.zip" --dir $dir
+          if ($LASTEXITCODE) { throw "Could not download the test package." }
+          Expand-Archive "$dir/updater-test-$env:BUILD_ARCH.zip" "$dir/extracted"
+          $env:FLUXSHOP_UPDATE_TEST_EXE = (Resolve-Path "$dir/extracted/FluxShop.exe").Path
+          $env:FLUXSHOP_SMOKE_LOG = Join-Path $env:RUNNER_TEMP "candidate-launch.log"
+          $process = Start-Process "$dir/extracted/updater-tests.exe" -ArgumentList 'real_startup_and_rollback','--ignored','--nocapture' -NoNewWindow -PassThru
+          if (-not $process.WaitForExit(80000)) { $process.Kill(); throw "Updater test process timed out." }
+          if (Test-Path $env:FLUXSHOP_SMOKE_LOG) { Get-Content $env:FLUXSHOP_SMOKE_LOG }
+          if ($process.ExitCode -ne 0) { throw "Native startup/rollback tests failed." }
+          Write-Output "Candidate started the Windows desktop and restored the previous executable after a failed startup."
