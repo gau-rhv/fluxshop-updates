@@ -17,6 +17,9 @@ permissions:
   contents: read
 jobs:
   windows:
+    # GitHub only exposes draft release artifacts to a token with write access.
+    permissions:
+      contents: write
     runs-on: windows-2025
     timeout-minutes: 12
     strategy:
@@ -24,7 +27,6 @@ jobs:
       matrix:
         arch: [x64, x86]
     env:
-      GH_TOKEN: ${{ github.token }}
       BASELINE_RELEASE: ${{ inputs.baseline }}
       EXPECTED_VERSION: ${{ inputs.update_version }}
       TEST_PACKAGE: ${{ inputs.candidate }}
@@ -84,6 +86,8 @@ jobs:
       - name: Run compiled candidate updater tests
         if: inputs.candidate != ''
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:TEST_PACKAGE -notmatch '^updater-validation-[0-9a-f]{7,40}$') { throw "Invalid test package." }
           $manifest = gh release view $env:TEST_PACKAGE --repo $env:GITHUB_REPOSITORY --json isDraft | ConvertFrom-Json
@@ -91,6 +95,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP "updater-fixtures"
           gh release download $env:TEST_PACKAGE --repo $env:GITHUB_REPOSITORY --pattern "updater-test-$env:BUILD_ARCH.zip" --dir $dir
           if ($LASTEXITCODE) { throw "Could not download the test package." }
+          Remove-Item Env:GH_TOKEN
           Expand-Archive "$dir/updater-test-$env:BUILD_ARCH.zip" "$dir/extracted"
           $env:FLUXSHOP_UPDATE_TEST_EXE = (Resolve-Path "$dir/extracted/FluxShop.exe").Path
           $env:FLUXSHOP_SMOKE_LOG = Join-Path $env:RUNNER_TEMP "candidate-smoke.log"
