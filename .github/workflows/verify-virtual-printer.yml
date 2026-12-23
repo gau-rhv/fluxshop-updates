@@ -87,13 +87,6 @@ jobs:
           'FLUXSHOP_TEST_STORAGE_ENDPOINT=http://127.0.0.1:9000' >> $env:GITHUB_ENV
           python -m pip install 'moto[server]==5.1.17'
           if ($LASTEXITCODE) { throw "Storage fixture install failed." }
-          $moto = (Get-Command moto_server).Source
-          Start-Process $moto -ArgumentList '-H','127.0.0.1','-p','9000' -RedirectStandardOutput "$env:RUNNER_TEMP\moto-out.log" -RedirectStandardError "$env:RUNNER_TEMP\moto-error.log"
-          $ready = $false
-          for ($i=0; $i -lt 30; $i++) {
-            try { Invoke-WebRequest 'http://127.0.0.1:9000' -TimeoutSec 2 | Out-Null; $ready = $true; break } catch { Start-Sleep -Seconds 1 }
-          }
-          if (-not $ready) { throw "Storage fixture unavailable." }
       - name: Run the real API and Windows customer worker
         if: inputs.fixture != ''
         shell: pwsh
@@ -114,8 +107,24 @@ jobs:
           $env:FLUXSHOP_TEST_NATIVE_EXE = Join-Path $folder 'virtual-tests.exe'
           $env:FLUXSHOP_TEST_APP = Join-Path $folder 'FluxShop.exe'
           $env:FLUXSHOP_TEST_INVENTORY = Join-Path $env:RUNNER_TEMP 'virtual-inventory.json'
-          pnpm exec tsx scripts/fluxshop-virtual-printer-test.ts
-          if ($LASTEXITCODE) { throw "FluxShop virtual print integration failed." }
+          # Keep object storage in the same step as its clients; the runner may
+          # terminate background processes from earlier PowerShell steps.
+          $moto = (Get-Command moto_server).Source
+          $storage = Start-Process $moto -ArgumentList '-H','127.0.0.1','-p','9000' -RedirectStandardOutput "$env:RUNNER_TEMP\moto-out.log" -RedirectStandardError "$env:RUNNER_TEMP\moto-error.log" -PassThru
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 30; $i++) {
+              try { Invoke-WebRequest 'http://127.0.0.1:9000' -TimeoutSec 2 | Out-Null; $ready = $true; break } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $ready) { throw "Storage fixture unavailable." }
+            pnpm exec tsx scripts/fluxshop-virtual-printer-test.ts
+            if ($LASTEXITCODE) { throw "FluxShop virtual print integration failed." }
+          } finally {
+            Stop-Process -Id $storage.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path "$env:RUNNER_TEMP\moto-error.log") {
+              Get-Content "$env:RUNNER_TEMP\moto-error.log" -Tail 15 | ForEach-Object { $_ -replace "\?.*", "?[redacted]" }
+            }
+          }
       - name: Remove private fixture and virtual printer
         if: always()
         shell: pwsh
