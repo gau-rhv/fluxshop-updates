@@ -30,6 +30,8 @@ jobs:
           Add-PrinterPort -Name $capture
           Add-Printer -Name $env:FLUXSHOP_TEST_QUEUE -DriverName $driver -PortName $capture
           Set-PrintConfiguration -PrinterName $env:FLUXSHOP_TEST_QUEUE -PaperSize A4 -Color $true
+          Add-Printer -Name "$env:FLUXSHOP_TEST_QUEUE Backup" -DriverName $driver -PortName $capture
+          Set-PrintConfiguration -PrinterName "$env:FLUXSHOP_TEST_QUEUE Backup" -PaperSize A4 -Color $true
           Get-PrintConfiguration -PrinterName $env:FLUXSHOP_TEST_QUEUE
           "FLUXSHOP_TEST_CAPTURE=$capture" >> $env:GITHUB_ENV
       - name: Install LibreOffice
@@ -105,7 +107,7 @@ jobs:
           $env:DATABASE_URL = $env:FLUXSHOP_TEST_DATABASE_URL
           pnpm exec drizzle-kit push --force
           if ($LASTEXITCODE) { throw "Database schema setup failed." }
-          foreach ($name in 'print-queue','fluxshop-customer-flow','fluxshop-billing','free-coupon-checkout') {
+          foreach ($name in 'print-queue','fluxshop-customer-flow','fluxshop-billing','free-coupon-checkout','fluxshop-settings') {
             pnpm "db:migrate:$name"
             if ($LASTEXITCODE) { throw "Database migration failed." }
           }
@@ -121,4 +123,5 @@ jobs:
           Remove-Item (Join-Path $env:RUNNER_TEMP 'fluxshop-integration') -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $env:RUNNER_TEMP 'fixture.enc') -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $env:RUNNER_TEMP 'fixture.zip') -Force -ErrorAction SilentlyContinue
+          Remove-Printer -Name "$env:FLUXSHOP_TEST_QUEUE Backup" -ErrorAction SilentlyContinue
           Remove-Printer -Name $env:FLUXSHOP_TEST_QUEUE -ErrorAction SilentlyContinue
