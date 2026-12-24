@@ -3,9 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Published installer version
+        description: Published FluxShop preview tag
         required: true
         default: v0.2.2-preview.1
+      baseline_package:
+        description: Published package to start from
+        type: choice
+        required: true
+        default: installer
+        options: [installer, portable]
       update_version:
         description: Expected version on the public update channel
         required: true
@@ -28,6 +34,7 @@ jobs:
         arch: [x64, x86]
     env:
       BASELINE_RELEASE: ${{ inputs.baseline }}
+      BASELINE_PACKAGE: ${{ inputs.baseline_package }}
       EXPECTED_VERSION: ${{ inputs.update_version }}
       TEST_PACKAGE: ${{ inputs.candidate }}
       BUILD_ARCH: ${{ matrix.arch }}
@@ -37,31 +44,45 @@ jobs:
         run: |
           if ($env:BASELINE_RELEASE -notmatch '^v\d+\.\d+\.\d+-preview\.\d+$' -or $env:EXPECTED_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version." }
           $root = "https://github.com/gau-rhv/fluxshop-updates/releases/download"
-          $setup = Join-Path $env:RUNNER_TEMP "FluxShop-Setup.exe"
-          curl.exe -fsSL --retry 3 -o $setup "$root/$env:BASELINE_RELEASE/FluxShop-Setup-$env:BUILD_ARCH.exe"
-          if ($LASTEXITCODE) { throw "Installer download failed." }
           $dest = Join-Path $env:RUNNER_TEMP "FluxShop-e2e"
-          $install = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$dest`"" -PassThru -Wait
-          if ($install.ExitCode -ne 0) { throw "Baseline install failed." }
+          if ($env:BASELINE_PACKAGE -eq 'portable') {
+            $zip = Join-Path $env:RUNNER_TEMP "FluxShop-Windows-$env:BUILD_ARCH.zip"
+            curl.exe -fsSL --retry 3 -o $zip "$root/$env:BASELINE_RELEASE/FluxShop-Windows-$env:BUILD_ARCH.zip"
+            if ($LASTEXITCODE) { throw "Baseline ZIP download failed." }
+            Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          } else {
+            $setup = Join-Path $env:RUNNER_TEMP "FluxShop-Setup.exe"
+            curl.exe -fsSL --retry 3 -o $setup "$root/$env:BASELINE_RELEASE/FluxShop-Setup-$env:BUILD_ARCH.exe"
+            if ($LASTEXITCODE) { throw "Installer download failed." }
+            $install = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$dest`"" -PassThru -Wait
+            if ($install.ExitCode -ne 0) { throw "Baseline install failed." }
+          }
           $exe = Join-Path $dest "FluxShop.exe"
           $expected = Invoke-RestMethod "$root/desktop-updates/manifest-$env:BUILD_ARCH.json"
           if ($expected.version -ne $env:EXPECTED_VERSION -or $expected.architecture -ne $env:BUILD_ARCH) { throw "Unexpected signed channel release." }
-          $wasCurrent = (Get-FileHash $exe -Algorithm SHA256).Hash -eq $expected.sha256
-          $shouldUpgrade = [version]($env:BASELINE_RELEASE.Substring(1).Split('-')[0]) -lt [version]$env:EXPECTED_VERSION
+          $baselineVersion = [version]($env:BASELINE_RELEASE.Substring(1).Split('-')[0])
+          $channelVersion = [version]$expected.version
+          $shouldUpgrade = $baselineVersion -lt $channelVersion
           # These preferences belong to the disposable Windows runner's user.
           $reg = "HKCU:\Software\Fluxella\FluxShop"
           New-Item -Path $reg -Force | Out-Null
           $prefs = '{"language":"hi","onboardingComplete":true,"backgroundMode":true,"startWithWindows":false,"automaticUpdates":true}'
           New-ItemProperty -Path $reg -Name PreferencesV1 -Value $prefs -PropertyType String -Force | Out-Null
           $env:FLUXSHOP_SMOKE_LOG = Join-Path $env:RUNNER_TEMP "update-launch.log"
-          $before = (Get-FileHash $exe).Hash
+          $before = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if (($baselineVersion -eq $channelVersion) -ne ($before -eq $expected.sha256)) {
+            throw "The baseline package and signed channel executable do not match their declared versions."
+          }
+          Write-Output "Testing FluxShop $baselineVersion ($env:BUILD_ARCH, $env:BASELINE_PACKAGE) against $channelVersion."
           $app = Start-Process $exe -PassThru
           try {
             $deadline = (Get-Date).AddSeconds(120)
             do {
               Start-Sleep -Milliseconds 500
               $app.Refresh()
-              $installedHash = (Get-FileHash $exe).Hash
+              # Windows may briefly lock the executable during replacement.
+              $digest = Get-FileHash -LiteralPath $exe -Algorithm SHA256 -ErrorAction SilentlyContinue
+              $installedHash = if ($digest) { $digest.Hash } else { $null }
               $running = Get-CimInstance Win32_Process -Filter "Name='FluxShop.exe'" | Where-Object ExecutablePath -eq $exe
               $backup = Get-ChildItem $dest -Directory -Filter ".fluxshop-update-*" | Where-Object { Test-Path (Join-Path $_.FullName 'previous.exe') }
               if ($shouldUpgrade -and $app.HasExited -and $installedHash -eq $expected.sha256 -and $running -and -not $backup) { break }
@@ -73,14 +94,16 @@ jobs:
               }
             } while ((Get-Date) -lt $deadline)
             if ($shouldUpgrade) {
-              if ($wasCurrent -or -not $app.HasExited -or $installedHash -ne $expected.sha256 -or -not $running -or $backup) { throw "Automatic update did not replace and restart the installed baseline." }
-              Write-Output "Verified automatic upgrade to $env:EXPECTED_VERSION on $env:BUILD_ARCH."
+              if (-not $app.HasExited -or $app.ExitCode -ne 0 -or $installedHash -ne $expected.sha256 -or -not $running -or $backup) { throw "Automatic update did not replace and restart the installed baseline." }
+              if (Test-Path (Join-Path $dest '.fluxshop-update-failed')) { throw "The updater recorded a failed install." }
+              Write-Output "Verified automatic upgrade from $baselineVersion to $channelVersion on $env:BUILD_ARCH."
             } else {
               if ($app.HasExited -or $installedHash -ne $before) { throw "Current release unexpectedly exited or changed." }
-              Write-Output "Verified public installer starts and the current channel does not replace it on $env:BUILD_ARCH."
+              Write-Output "Verified public baseline starts and the current channel leaves its executable in place on $env:BUILD_ARCH."
             }
             if ((Get-ItemProperty -Path $reg -Name PreferencesV1).PreferencesV1 -ne $prefs) { throw "The update changed saved Windows settings." }
           } finally {
+            if (Test-Path $env:FLUXSHOP_SMOKE_LOG) { Get-Content $env:FLUXSHOP_SMOKE_LOG }
             Get-CimInstance Win32_Process -Filter "Name='FluxShop.exe'" | Where-Object ExecutablePath -eq $exe | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore }
           }
       - name: Run compiled candidate updater tests
